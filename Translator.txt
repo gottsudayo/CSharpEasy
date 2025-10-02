@@ -1,0 +1,416 @@
+﻿// Translator.cs
+using System;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace cec
+{
+    public static class Translator
+    {
+        // 自動追加する using 群
+        private static readonly string[] DefaultUsings = new[] {
+        "using System;",
+        "using System.Collections.Generic;",
+        "using System.Linq;",
+        "using System.Text;",
+        "using System.Threading.Tasks;"
+    };
+
+        // メインエントリ (ファイル名拡張子無し)
+        // 戻り値: Dictionary<targetFileName.cs, fileContent>
+        public static Dictionary<string, string> TranslateToFiles(string source, string fileBaseName)
+        {
+            // 正規化
+            source = source.Replace("\r\n", "\n").Replace("\r", "\n");
+
+            // 1) 抽出: 明示的に定義された class ブロックを取り出す
+            var classMap = ExtractClasses(source); // className -> full class text (incl braces)
+
+            // 2) 本文から class ブロックを除去
+            string mainBody = RemoveClassBlocks(source);
+
+            // 3) Translate main body into C# statements (with variable inference, replacements etc.)
+            string translatedMainBody = TranslateBody(mainBody, fileBaseName, out HashSet<string> globalsDeclared);
+
+            // 4) Build main file. If there is no explicit top-level class in original source,
+            //    we wrap translatedMainBody into namespace/fileclass/Main.
+            var outputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            string mainCs = BuildMainFile(translatedMainBody, fileBaseName);
+            outputs[fileBaseName + ".cs"] = mainCs;
+
+            // 5) For each explicit class, produce its own .cs file (translate inner body, convert init->ctor)
+            foreach (var kv in classMap)
+            {
+                string className = kv.Key;
+                string classText = kv.Value; // includes "class Name { ... }"
+                string classCs = TranslateClassToFile(className, classText, fileBaseName);
+                outputs[className + ".cs"] = classCs;
+            }
+
+            return outputs;
+        }
+
+        // --------------------------
+        // Helper: Extract classes
+        // --------------------------
+        private static Dictionary<string, string> ExtractClasses(string src)
+        {
+            var dict = new Dictionary<string, string>();
+            // find "class Name {" occurrences (not matching inside strings)
+            var regex = new Regex(@"(^|\n)\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", RegexOptions.Multiline);
+            var matches = regex.Matches(src);
+            foreach (Match m in matches)
+            {
+                string name = m.Groups[2].Value;
+                int start = m.Index + (m.Groups[1].Length); // actual start index of 'class'
+                int braceOpen = src.IndexOf('{', start);
+                if (braceOpen < 0) continue;
+                int braceClose = FindMatchingBrace(src, braceOpen);
+                if (braceClose < 0) continue;
+                string classText = src.Substring(start, braceClose - start + 1);
+                if (!dict.ContainsKey(name)) dict[name] = classText;
+            }
+            return dict;
+        }
+
+        // Remove class blocks from main source so they won't be duplicated
+        private static string RemoveClassBlocks(string src)
+        {
+            var sb = new StringBuilder();
+            var regex = new Regex(@"(^|\n)\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", RegexOptions.Multiline);
+            var matches = regex.Matches(src).Cast<Match>().OrderBy(m => m.Index);
+            int last = 0;
+            foreach (var m in matches)
+            {
+                int start = m.Index + m.Groups[1].Length;
+                int braceOpen = src.IndexOf('{', start);
+                if (braceOpen < 0) continue;
+                int braceClose = FindMatchingBrace(src, braceOpen);
+                if (braceClose < 0) continue;
+                sb.Append(src.Substring(last, start - last));
+                last = braceClose + 1;
+            }
+            sb.Append(src.Substring(last));
+            return sb.ToString();
+        }
+
+        // find matching brace index for an opening brace index
+        private static int FindMatchingBrace(string s, int openIndex)
+        {
+            int depth = 0;
+            bool inString = false;
+            char stringChar = '\0';
+            for (int i = openIndex; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (!inString && (c == '"' || c == '\''))
+                {
+                    inString = true; stringChar = c;
+                    continue;
+                }
+                else if (inString)
+                {
+                    if (c == stringChar)
+                    {
+                        // handle escaped quote \" or \'
+                        int backslashes = 0;
+                        int j = i - 1;
+                        while (j >= 0 && s[j] == '\\') { backslashes++; j--; }
+                        if (backslashes % 2 == 0) inString = false;
+                    }
+                    continue;
+                }
+
+                if (c == '{') depth++;
+                else if (c == '}')
+                {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        // --------------------------
+        // Translate class block -> separate .cs content
+        // --------------------------
+        private static string TranslateClassToFile(string className, string classSrc, string namespaceName)
+        {
+            // classSrc starts with "class Name {"
+            int open = classSrc.IndexOf('{');
+            if (open < 0) return "";
+            int close = FindMatchingBrace(classSrc, open);
+            if (close < 0) return "";
+
+            string inner = classSrc.Substring(open + 1, close - open - 1);
+            // translate inner with class-context (we need to convert init(...) { } -> constructor)
+            string translatedInner = TranslateClassInner(inner, className);
+
+            var sb = new StringBuilder();
+            foreach (var u in DefaultUsings) sb.AppendLine(u);
+            sb.AppendLine();
+            sb.AppendLine($"namespace {MakeSafeIdentifier(namespaceName)}");
+            sb.AppendLine("{");
+            sb.AppendLine($"    public class {MakeSafeIdentifier(className)}");
+            sb.AppendLine("    {");
+            // indent translated inner
+            foreach (var ln in translatedInner.Split('\n'))
+            {
+                if (ln.Length == 0) sb.AppendLine();
+                else sb.AppendLine("        " + ln);
+            }
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            return sb.ToString();
+        }
+
+        // Convert class inner body: convert init(...) { -> public ClassName(...) {, do variable heuristics
+        private static string TranslateClassInner(string inner, string className)
+        {
+            // First, split logical lines and process similar to TranslateBody
+            var lines = SplitLinesPreserve(inner);
+            var sb = new StringBuilder();
+            var declared = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var raw in lines)
+            {
+                string line = raw.Trim();
+                if (string.IsNullOrEmpty(line)) { sb.AppendLine(); continue; }
+
+                // handle init -> constructor
+                // detect: init (args) {
+                var mInit = Regex.Match(line, @"^init\s*\((.*)\)\s*\{");
+                if (mInit.Success)
+                {
+                    string args = mInit.Groups[1].Value.Trim();
+                    // convert to constructor signature
+                    sb.AppendLine($"public {className}({args}) {{");
+                    continue;
+                }
+
+                // other transforms: enter/print, im(not expected inside class), if/while/sw/for etc.
+                string processed = line;
+                processed = ReplacePrints(processed);
+                processed = ReplaceControlShorthands(processed);
+
+                // variable assignment detection
+                var assign = Regex.Match(processed, @"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);?$");
+                if (assign.Success)
+                {
+                    string v = assign.Groups[1].Value;
+                    if (!declared.Contains(v))
+                    {
+                        declared.Add(v);
+                        // infer type
+                        string expr = assign.Groups[2].Value.Trim().TrimEnd(';');
+                        string t = InferTypeFromExpr(expr);
+                        processed = $"{t} {v} = {expr};";
+                    }
+                    else if (!processed.EndsWith(";")) processed = processed.TrimEnd(';') + ";";
+                }
+                else
+                {
+                    // ensure semicolon if needed
+                    if (!processed.EndsWith("{") && !processed.EndsWith("}") && !processed.EndsWith(";"))
+                        processed = processed + ";";
+                }
+                sb.AppendLine(processed);
+            }
+
+            return sb.ToString();
+        }
+
+        // --------------------------
+        // Translate main body (top-level) - includes var inference and replacements
+        // --------------------------
+        private static string TranslateBody(string body, string fileBaseName, out HashSet<string> declaredVars)
+        {
+            var lines = SplitLinesPreserve(body);
+            var sb = new StringBuilder();
+            declaredVars = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var raw in lines)
+            {
+                string line = raw.Trim();
+                if (string.IsNullOrEmpty(line)) { sb.AppendLine(); continue; }
+
+                // im -> using
+                if (line.StartsWith("im "))
+                {
+                    string rest = line.Substring(3).Trim().TrimEnd(';');
+                    sb.AppendLine("using " + rest + ";");
+                    continue;
+                }
+
+                // comments passthrough
+                if (line.StartsWith("//") || line.StartsWith("/*"))
+                {
+                    sb.AppendLine(line);
+                    continue;
+                }
+
+                // replace prints & control shorthands
+                line = ReplacePrints(line);
+                line = ReplaceControlShorthands(line);
+
+                // foreach shorthand: for item in coll { -> foreach (var item in coll) {
+                if (Regex.IsMatch(line, @"^(for|foreach)\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+.+\{$", RegexOptions.IgnoreCase))
+                {
+                    line = Regex.Replace(line, @"^(?:for|foreach)\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)\{$", m => $"foreach (var {m.Groups[1].Value} in {m.Groups[2].Value.Trim()}) {{", RegexOptions.IgnoreCase);
+                }
+
+                // variable assignment detection at top-level
+                var assign = Regex.Match(line, @"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);?$");
+                if (assign.Success)
+                {
+                    string varName = assign.Groups[1].Value;
+                    string expr = assign.Groups[2].Value.Trim().TrimEnd(';');
+                    if (!declaredVars.Contains(varName))
+                    {
+                        declaredVars.Add(varName);
+                        string t = InferTypeFromExpr(expr);
+                        sb.AppendLine($"{t} {varName} = {expr};");
+                        continue;
+                    }
+                    else
+                    {
+                        if (!line.EndsWith(";")) line = line + ";";
+                    }
+                }
+
+                // ensure semicolon if needed
+                if (!line.EndsWith("{") && !line.EndsWith("}") && !line.EndsWith(";"))
+                    line = line + ";";
+
+                sb.AppendLine(line);
+            }
+
+            return sb.ToString();
+        }
+
+        // --------------------------
+        // Replace enter/print forms
+        // --------------------------
+        private static string ReplacePrints(string line)
+        {
+            // enter(expr) -> Console.WriteLine(expr)
+            line = Regex.Replace(line, @"\benter\s*\((.*)\)", m => $"Console.WriteLine({m.Groups[1].Value})");
+            line = Regex.Replace(line, @"\bprint\s*\((.*)\)", m => $"Console.Write({m.Groups[1].Value})");
+
+            // enter "text" (no parentheses)
+            line = Regex.Replace(line, @"^enter\s+""([\s\S]*)""", m => $"Console.WriteLine(\"{m.Groups[1].Value}\")");
+            line = Regex.Replace(line, @"^enter\s+'([\s\S]*)'", m => $"Console.WriteLine('{m.Groups[1].Value}')");
+            line = Regex.Replace(line, @"^print\s+""([\s\S]*)""", m => $"Console.Write(\"{m.Groups[1].Value}\")");
+            line = Regex.Replace(line, @"^print\s+'([\s\S]*)'", m => $"Console.Write('{m.Groups[1].Value}')");
+
+            return line;
+        }
+
+        // --------------------------
+        // Replace control shorthands: if/while/sw -> add parentheses when omitted
+        // --------------------------
+        private static string ReplaceControlShorthands(string line)
+        {
+            // if x > 0 {  -> if (x > 0) {
+            line = Regex.Replace(line, @"^if\s+([^{}]+)\s*\{", m => $"if ({m.Groups[1].Value.Trim()}) {{");
+
+            // while x < 10 { -> while (x < 10) {
+            line = Regex.Replace(line, @"^while\s+([^{}]+)\s*\{", m => $"while ({m.Groups[1].Value.Trim()}) {{");
+
+            // sw expr { -> switch (expr) {
+            line = Regex.Replace(line, @"^sw\s+([^{}]+)\s*\{", m => $"switch ({m.Groups[1].Value.Trim()}) {{");
+
+            return line;
+        }
+
+        // --------------------------
+        // Basic type inference from expression (heuristic)
+        // returns C# type or 'var' (default)
+        // --------------------------
+        private static string InferTypeFromExpr(string expr)
+        {
+            expr = expr.Trim();
+
+            // string literal
+            if (Regex.IsMatch(expr, @"^@?\""[\s\S]*\""$") || Regex.IsMatch(expr, @"^'.*'$"))
+                return "string";
+
+            // bool literal
+            if (expr == "true" || expr == "false") return "bool";
+
+            // integer literal
+            if (Regex.IsMatch(expr, @"^[+-]?\d+$")) return "int";
+
+            // double/float literal (contains dot or exponent)
+            if (Regex.IsMatch(expr, @"^[+-]?\d+\.\d+([eE][+-]?\d+)?$") ||
+                Regex.IsMatch(expr, @"^[+-]?\d+[eE][+-]?\d+$")) return "double";
+
+            // new Type(...) -> Type
+            var mNew = Regex.Match(expr, @"^new\s+([A-Za-z_][A-Za-z0-9_<>]*)\s*\(.*\)$");
+            if (mNew.Success) return mNew.Groups[1].Value;
+
+            // array literal (very simple: new[] { ... } or { ... })
+            if (expr.StartsWith("new[]") || expr.StartsWith("new ") && expr.Contains("{")) return "var";
+
+            // method call or identifier: unknown -> var
+            return "var";
+        }
+
+        // --------------------------
+        // Build main wrapper file for fileBaseName
+        // --------------------------
+        private static string BuildMainFile(string translatedBody, string fileBaseName)
+        {
+            var sb = new StringBuilder();
+            foreach (var u in DefaultUsings) sb.AppendLine(u);
+            sb.AppendLine();
+            sb.AppendLine($"namespace {MakeSafeIdentifier(fileBaseName)}");
+            sb.AppendLine("{");
+            sb.AppendLine($"    public class {MakeSafeIdentifier(fileBaseName)}");
+            sb.AppendLine("    {");
+            sb.AppendLine("        public static void Main(string[] args)");
+            sb.AppendLine("        {");
+            // indent body by 12 spaces (3 tabs)
+            foreach (var ln in translatedBody.Split('\n'))
+            {
+                if (ln.Length == 0) sb.AppendLine();
+                else sb.AppendLine("            " + ln);
+            }
+            sb.AppendLine("        }");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            return sb.ToString();
+        }
+
+        // --------------------------
+        // Utility: split lines preserving empty lines
+        // --------------------------
+        private static List<string> SplitLinesPreserve(string s)
+        {
+            var list = new List<string>();
+            using (StringReader sr = new StringReader(s))
+            {
+                string l;
+                while ((l = sr.ReadLine()) != null) list.Add(l);
+            }
+            return list;
+        }
+
+        private static string MakeSafeIdentifier(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "Program";
+            var sb = new StringBuilder();
+            foreach (char c in s)
+            {
+                if (char.IsLetterOrDigit(c) || c == '_') sb.Append(c);
+                else sb.Append('_');
+            }
+            if (!char.IsLetter(sb[0]) && sb[0] != '_') sb.Insert(0, '_');
+            return sb.ToString();
+        }
+    }
+}

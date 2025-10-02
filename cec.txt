@@ -1,0 +1,79 @@
+﻿// cec.cs
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Linq;
+using System.Collections.Generic;
+
+namespace cec
+{
+    class CEC
+    {
+        static int Main(string[] args)
+        {
+            if (args.Length < 1)
+            {
+                Console.WriteLine("Usage: cec <file.cse>");
+                return 1;
+            }
+
+            string input = args[0];
+            if (!File.Exists(input))
+            {
+                Console.WriteLine("File not found: " + input);
+                return 1;
+            }
+
+            string baseName = Path.GetFileNameWithoutExtension(input);
+            string dir = Path.GetDirectoryName(Path.GetFullPath(input));
+
+            try
+            {
+                string source = File.ReadAllText(input);
+                var files = Translator.TranslateToFiles(source, baseName);
+
+                // Write translated files into same directory (or temp if you prefer)
+                List<string> csPaths = new List<string>();
+                foreach (var kv in files)
+                {
+                    string outPath = Path.Combine(dir, kv.Key);
+                    File.WriteAllText(outPath, kv.Value, System.Text.Encoding.UTF8);
+                    csPaths.Add(outPath);
+                }
+
+                string outputExe = Path.Combine(dir, baseName + ".exe");
+
+                // Build csc args: all cs files
+                string argsCsc = $"/t:exe /out:\"{outputExe}\"";
+                foreach (var arg in csPaths) argsCsc += $" \"{arg}\"";
+
+                var psi = new ProcessStartInfo("csc", argsCsc)
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                var p = Process.Start(psi);
+                p.WaitForExit();
+
+                string err = p.StandardError.ReadToEnd();
+                string outp = p.StandardOutput.ReadToEnd();
+
+                if (p.ExitCode != 0)
+                {
+                    Console.WriteLine("Compilation failed:");
+                    Console.WriteLine(err);
+                    return 1;
+                }
+
+                Console.WriteLine("Compiled: " + outputExe);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Error: " + ex.Message);
+                return 1;
+            }
+        }
+    }
+}
